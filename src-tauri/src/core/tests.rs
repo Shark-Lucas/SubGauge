@@ -89,6 +89,7 @@ fn account(site: String, id: &str) -> AccountSummary {
 }
 fn session(expired: bool) -> Session {
     Session {
+        scai: None,
         access_token: "test-access".into(),
         refresh_token: Some("test-refresh".into()),
         expires_at: Utc::now().timestamp() + if expired { -10 } else { 3600 },
@@ -1537,4 +1538,139 @@ async fn rolling_record_ranking_rejects_mismatched_server_pagination() {
     assert!(error.contains("分页参数"));
     server.abort();
     cleanup(&engine);
+}
+
+#[test]
+fn scai_routing_is_https_only_and_legacy_session_still_deserializes() {
+    for site in ["https://SCAI.my/", "https://scai.my:443/"] {
+        assert!(scai::supports(&client::normalize_site(site).unwrap()));
+    }
+    for site in [
+        "http://scai.my",
+        "https://scai.my:444",
+        "https://scai.my/sub",
+    ] {
+        assert!(scai::is_host(site));
+        assert!(!scai::supports(site));
+    }
+    assert!(!scai::is_host("https://scai.my.example.com"));
+    let legacy: Session = serde_json::from_value(json!({
+        "access_token":"legacy", "refresh_token":"legacy-refresh", "expires_at":1770000000_i64,
+    }))
+    .unwrap();
+    assert!(legacy.scai.is_none());
+    assert_eq!(legacy.refresh_token.as_deref(), Some("legacy-refresh"));
+}
+
+#[tokio::test]
+async fn scai_session_renewal_keeps_rotated_cookie_and_normalizes_usage() {
+    let bundle = |expires_at| {
+        json!({
+            "access_token": "fixture-access", "access_expires_at": expires_at,
+            "session": {"sid":"fixture-session"}, "user": {"id":7},
+        })
+    };
+    let (site, server) = server(move |request| {
+        let first = request.lines().next().unwrap();
+        let headers = request
+            .split("\r\n\r\n")
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        let reply = |data, cookie: Option<&str>| {
+            let headers = cookie
+                .into_iter()
+                .map(|value| {
+                    (
+                        "Set-Cookie".into(),
+                        format!("new_api_refresh={value}; HttpOnly; Secure"),
+                    )
+                })
+                .collect();
+            (200, json!({"success": true, "data": data}), headers)
+        };
+        if first.starts_with("GET /api/status ") {
+            reply(json!({"quota_per_unit": 500000}), None)
+        } else if first.starts_with("POST /api/user/login ") {
+            let body: Value =
+                serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(
+                body,
+                json!({"username":"fixture-user", "password":"fixture-password"})
+            );
+            reply(bundle(Utc::now().timestamp() - 10), Some("original"))
+        } else if first.starts_with("POST /api/user/auth/refresh ") {
+            assert!(headers.contains("\r\nx-auth-session: fixture-session\r\n"));
+            assert!(headers.contains("\r\norigin: http://127.0.0.1:"));
+            assert!(headers
+                .lines()
+                .any(|s| s == "cookie: new_api_refresh=original"));
+            reply(bundle(Utc::now().timestamp() + 900), Some("rotated"))
+        } else if first.starts_with("GET /api/log/self?") {
+            assert!(headers
+                .lines()
+                .any(|s| s == "authorization: bearer fixture-access"));
+            assert!(headers.lines().any(|s| s == "new-api-user: 7"));
+            assert!(!headers.contains("\r\ncookie:"));
+            let target = first.split_whitespace().nth(1).unwrap();
+            let url = url::Url::parse(&format!("http://fixture{target}")).unwrap();
+            let params = url.query_pairs().collect::<HashMap<_, _>>();
+            assert_eq!(params.get("p").map(|s| s.as_ref()), Some("2"));
+            assert_eq!(
+                params.get("start_timestamp").map(|s| s.as_ref()),
+                Some("1770000000")
+            );
+            assert_eq!(params.get("type").map(|s| s.as_ref()), Some("2"));
+            reply(
+                json!({"page":2,"page_size":1,"total":2,"items":[{
+                    "id":1,"created_at":1770000001_i64,"model_name":"fixture-model",
+                    "token_id":12,"token_name":"fixture-key","quota":1250,
+                    "prompt_tokens":100,"completion_tokens":10,"use_time":3,"is_stream":true,
+                    "other":"{\"cache_tokens\":25}","ignored":"private field",
+                }]}),
+                None,
+            )
+        } else if first.starts_with("POST /api/user/auth/logout ") {
+            assert!(headers
+                .lines()
+                .any(|s| s == "cookie: new_api_refresh=rotated"));
+            reply(Value::Null, None)
+        } else {
+            panic!("unexpected fixture route");
+        }
+    })
+    .await;
+    let api = Api::new().unwrap();
+    let mut session = scai::login(&api, &site, "fixture-user", "fixture-password")
+        .await
+        .unwrap();
+    let original = session.clone();
+    let data = scai::request(
+        &api,
+        &site,
+        "/usage",
+        &mut session,
+        &[
+            ("page".into(), "2".into()),
+            ("page_size".into(), "1".into()),
+            ("start_timestamp".into(), "1770000000".into()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(original.access_token, session.access_token);
+    assert!(original != session);
+    assert_eq!(session.refresh_token.as_deref(), Some("rotated"));
+    let restored: Session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+    assert!(restored == session);
+    let row = stats::record(&data["items"][0]).unwrap();
+    assert_eq!(row.totals.cost, "0.0025");
+    assert_eq!(row.totals.input_tokens, 75);
+    assert_eq!(row.totals.cache_read_tokens, 25);
+    assert_eq!(row.totals.total_tokens, 110);
+    assert_eq!(row.totals.cache_rate, Some(0.25));
+    assert_eq!(row.duration_ms, Some(3000.0));
+    assert!(data["items"][0].get("ignored").is_none());
+    scai::logout(&api, &site, &restored).await;
+    server.abort();
 }

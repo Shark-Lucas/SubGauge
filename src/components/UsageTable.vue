@@ -64,8 +64,8 @@ function fullTime(value: string) {
               <div class="token-detail">
                 <span>普通输入<strong>{{ item.inputTokens.toLocaleString('en-US') }}</strong></span>
                 <span>输出<strong>{{ item.outputTokens.toLocaleString('en-US') }}</strong></span>
-                <span>缓存读取<strong>{{ item.cacheReadTokens.toLocaleString('en-US') }}</strong></span>
-                <span>缓存写入<strong>{{ item.cacheCreationTokens.toLocaleString('en-US') }}</strong></span>
+                <span>缓存读取<strong>{{ item.cacheUnavailable ? '—' : item.cacheReadTokens.toLocaleString('en-US') }}</strong></span>
+                <span>缓存写入<strong>{{ item.cacheUnavailable ? '—' : item.cacheCreationTokens.toLocaleString('en-US') }}</strong></span>
                 <span>缓存率<strong>{{ cache(item) }}</strong></span>
                 <span>耗时<strong>{{ item.durationMs == null ? '—' : (item.durationMs / 1000).toFixed(2) + ' 秒' }}</strong></span>
               </div>

@@ -85,7 +85,8 @@ impl Totals {
             + self.cache_read_tokens
             + self.cache_creation_tokens;
         let input = self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens;
-        self.cache_rate = (input > 0).then(|| self.cache_read_tokens as f64 / input as f64);
+        self.cache_rate = (!self.cache_unavailable && input > 0)
+            .then(|| self.cache_read_tokens as f64 / input as f64);
     }
     pub fn add(&mut self, other: &Self) {
         self.cost = (Decimal::from_str(&self.cost).unwrap_or_default()
@@ -97,6 +98,7 @@ impl Totals {
         self.output_tokens += other.output_tokens;
         self.cache_read_tokens += other.cache_read_tokens;
         self.cache_creation_tokens += other.cache_creation_tokens;
+        self.cache_unavailable |= other.cache_unavailable;
         self.recalculate();
     }
     pub fn from_summary(v: &Value) -> Result<Self, String> {
@@ -134,6 +136,7 @@ pub fn record(v: &Value) -> Result<UsageRecord, String> {
         output_tokens: number(v, "output_tokens")?,
         cache_read_tokens: number(v, "cache_read_tokens")?,
         cache_creation_tokens: number(v, "cache_creation_tokens")?,
+        cache_unavailable: v["cache_unavailable"].as_bool().unwrap_or(false),
         ..Totals::default()
     };
     t.recalculate();

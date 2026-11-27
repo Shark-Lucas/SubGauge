@@ -111,6 +111,8 @@ pub struct Totals {
     pub cache_creation_tokens: u64,
     pub total_tokens: u64,
     pub cache_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_unavailable: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

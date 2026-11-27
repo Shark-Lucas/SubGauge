@@ -1,18 +1,20 @@
 use chrono::Utc;
-use reqwest::{Client, StatusCode};
+use reqwest::{header::HeaderMap, Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use url::Url;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scai: Option<super::scai::ScaiSession>,
 }
 pub struct Api {
-    client: Client,
+    pub(super) client: Client,
 }
 #[derive(Clone, Debug)]
 pub struct ApiError {
@@ -92,6 +94,43 @@ impl Api {
         if let Some(body) = body {
             req = req.json(&body);
         }
+        let (v, status, _) = self
+            .send_json(req, "站点未返回 Sub2API JSON 数据，请检查站点地址。")
+            .await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
+        if !status.is_success() || code != 0 {
+            let hint = format!(
+                "{} {}",
+                v["message"].as_str().unwrap_or(""),
+                v["reason"].as_str().unwrap_or("")
+            )
+            .to_lowercase();
+            let message = if hint.contains("captcha") || hint.contains("turnstile") {
+                "站点要求验证码验证；当前连接方式暂不支持此挑战，需要验证该站点支持的登录衔接方式。"
+            } else if status == StatusCode::UNAUTHORIZED {
+                "登录失效或邮箱密码不正确，请重新登录。"
+            } else if status == StatusCode::FORBIDDEN {
+                "站点拒绝访问当前个人接口。"
+            } else if status == StatusCode::NOT_FOUND {
+                "站点缺少所需个人接口，可能需要更新 Sub2API。"
+            } else if path.contains("2fa") {
+                "二次验证码无效或已过期，请重试。"
+            } else {
+                "站点请求失败，请稍后重试。"
+            };
+            return Err(ApiError {
+                message: message.into(),
+                unauthorized: status == StatusCode::UNAUTHORIZED,
+                retry_after: None,
+            });
+        }
+        Ok(v.get("data").cloned().unwrap_or(v))
+    }
+    pub(super) async fn send_json(
+        &self,
+        req: RequestBuilder,
+        invalid_json: &str,
+    ) -> Result<(Value, StatusCode, HeaderMap), ApiError> {
         let mut response = req.send().await.map_err(|e| {
             if e.is_timeout() {
                 ApiError::from("连接超时，保留上次结果。")
@@ -100,6 +139,7 @@ impl Api {
             }
         })?;
         let status = response.status();
+        let headers = response.headers().clone();
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -132,40 +172,13 @@ impl Api {
             message: if status == StatusCode::UNAUTHORIZED {
                 "登录已过期，请重新登录。"
             } else {
-                "站点未返回 Sub2API JSON 数据，请检查站点地址。"
+                invalid_json
             }
             .into(),
             unauthorized: status == StatusCode::UNAUTHORIZED,
             retry_after: None,
         })?;
-        let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
-        if !status.is_success() || code != 0 {
-            let hint = format!(
-                "{} {}",
-                v["message"].as_str().unwrap_or(""),
-                v["reason"].as_str().unwrap_or("")
-            )
-            .to_lowercase();
-            let message = if hint.contains("captcha") || hint.contains("turnstile") {
-                "站点要求验证码验证；当前连接方式暂不支持此挑战，需要验证该站点支持的登录衔接方式。"
-            } else if status == StatusCode::UNAUTHORIZED {
-                "登录失效或邮箱密码不正确，请重新登录。"
-            } else if status == StatusCode::FORBIDDEN {
-                "站点拒绝访问当前个人接口。"
-            } else if status == StatusCode::NOT_FOUND {
-                "站点缺少所需个人接口，可能需要更新 Sub2API。"
-            } else if path.contains("2fa") {
-                "二次验证码无效或已过期，请重试。"
-            } else {
-                "站点请求失败，请稍后重试。"
-            };
-            return Err(ApiError {
-                message: message.into(),
-                unauthorized: status == StatusCode::UNAUTHORIZED,
-                retry_after: None,
-            });
-        }
-        Ok(v.get("data").cloned().unwrap_or(v))
+        Ok((v, status, headers))
     }
     pub fn session(v: &Value) -> Result<Session, String> {
         let token = v["access_token"]
@@ -174,6 +187,7 @@ impl Api {
             .ok_or("站点未返回有效会话")?;
         Ok(Session {
             access_token: token.into(),
+            scai: None,
             refresh_token: v["refresh_token"]
                 .as_str()
                 .filter(|v| !v.is_empty())
@@ -215,6 +229,12 @@ impl Api {
         session: &mut Session,
         query: &[(String, String)],
     ) -> Result<Value, ApiError> {
+        if super::scai::supports(site) {
+            return super::scai::request(self, site, path, session, query).await;
+        }
+        if session.scai.is_some() {
+            return Err("ScAI 会话只能用于其官方站点。".into());
+        }
         if session.expires_at <= Utc::now().timestamp() + 30 {
             self.renew(site, session).await?;
         }

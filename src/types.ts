@@ -23,6 +23,7 @@ export interface UsageTotals {
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
+  cacheUnavailable?: boolean
   cacheCreationTokens: number
 }
 export interface UsageRecord extends UsageTotals {

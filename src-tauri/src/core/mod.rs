@@ -1,4 +1,5 @@
 mod client;
+mod scai;
 mod stats;
 mod storage;
 pub(crate) use storage::atomic_write;
@@ -313,7 +314,18 @@ impl Engine {
     pub async fn login(&self, input: LoginInput) -> Result<LoginOutcome, String> {
         let site = client::normalize_site(&input.site)?;
         if input.email.trim().is_empty() || input.password.is_empty() {
-            return Err("请输入邮箱和密码。".into());
+            return Err("请输入登录账号和密码。".into());
+        }
+        if scai::is_host(&site) {
+            if !scai::supports(&site) {
+                return Err("请使用 ScAI 的官方 HTTPS 地址 https://scai.my/。".into());
+            }
+            let session = scai::login(&self.api, &site, input.email.trim(), &input.password)
+                .await
+                .map_err(|e| e.message)?;
+            return self
+                .finish_login(site, input.alias, input.remember, session)
+                .await;
         }
         let v = self
             .api
@@ -351,7 +363,7 @@ impl Engine {
                 state: None,
             });
         }
-        self.finish_login(site, input.alias, input.remember, v)
+        self.finish_login(site, input.alias, input.remember, Api::session(&v)?)
             .await
     }
     pub async fn complete_2fa(
@@ -388,16 +400,16 @@ impl Engine {
             .await
             .map_err(|e| e.message)?;
         self.state.lock().unwrap().pending.remove(&challenge_id);
-        self.finish_login(site, alias, remember, v).await
+        self.finish_login(site, alias, remember, Api::session(&v)?)
+            .await
     }
     async fn finish_login(
         &self,
         site: String,
         alias: String,
         remember: bool,
-        v: Value,
+        mut session: Session,
     ) -> Result<LoginOutcome, String> {
-        let mut session = Api::session(&v)?;
         let profile = self
             .api
             .request(&site, "/user/profile", &mut session, &[])
@@ -410,7 +422,11 @@ impl Engine {
             .as_str()
             .ok_or("站点未返回邮箱")?
             .to_owned();
-        let id = format!("{site}#{user_id}");
+        let id = if scai::supports(&site) {
+            format!("scai:{site}#{user_id}")
+        } else {
+            format!("{site}#{user_id}")
+        };
         let encrypted = if remember {
             Some(storage::protect(
                 &serde_json::to_vec(&session).map_err(|_| "会话编码失败")?,
@@ -611,7 +627,16 @@ impl Engine {
             }
         }
         self.persist()?;
-        if let Some(token) = session.and_then(|s| s.refresh_token) {
+        let refresh_token = session
+            .as_ref()
+            .filter(|s| s.scai.is_none())
+            .and_then(|s| s.refresh_token.as_ref());
+        if let Some(session) = session
+            .as_ref()
+            .filter(|s| s.scai.is_some() && scai::supports(&a.site))
+        {
+            scai::logout(&self.api, &a.site, session).await;
+        } else if let Some(token) = refresh_token {
             let _ = self
                 .api
                 .raw(
@@ -648,7 +673,7 @@ impl Engine {
                 retry_after: Some(remaining as u64),
             });
         }
-        let old = session.access_token.clone();
+        let old = session.clone();
         let result = self.api.request(&a.site, path, session, query).await;
         if let Some(error) = result.as_ref().err().filter(|e| e.retry_after.is_some()) {
             let deadline = Utc::now().timestamp() + error.retry_after.unwrap() as i64;
@@ -679,7 +704,7 @@ impl Engine {
                 self.persist().map_err(ApiError::from)?;
             }
         }
-        if session.access_token != old {
+        if *session != old {
             let remember = {
                 let s = self.state.lock().unwrap();
                 s.runtime
@@ -740,6 +765,14 @@ impl Engine {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<(String, String)>, ApiError> {
+        if scai::supports(&a.site) {
+            // The remote bounds are inclusive and the logs have second precision.
+            let first = start.timestamp() + i64::from(start.timestamp_subsec_nanos() != 0);
+            return Ok(vec![
+                ("start_timestamp".into(), first.to_string()),
+                ("end_timestamp".into(), end.timestamp().to_string()),
+            ]);
+        }
         let tz = stats::timezone(&a.preferences.timezone).map_err(ApiError::from)?;
         Ok(vec![
             (
@@ -1077,7 +1110,8 @@ impl Engine {
         model: Option<&str>,
     ) -> Result<(Vec<UsageRecord>, bool), ApiError> {
         let mut query = Self::dates(a, start, end - Duration::nanoseconds(1))?;
-        Self::filters(&mut query, key, model);
+        let scai = scai::supports(&a.site);
+        Self::filters(&mut query, if scai { None } else { key }, model);
         let mut final_rows = vec![];
         for _ in 0..2 {
             let mut rows = HashMap::new();
@@ -1129,7 +1163,10 @@ impl Engine {
             };
             final_rows = rows
                 .into_values()
-                .filter(|r| stats::within(r, start, end))
+                .filter(|r| {
+                    stats::within(r, start, end)
+                        && (!scai || key.is_none_or(|id| id == r.api_key_id))
+                })
                 .collect();
             final_rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
             if reached && stable && count_matches {
@@ -1146,7 +1183,7 @@ impl Engine {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<(Totals, bool), ApiError> {
-        if range == UsageRange::Recent {
+        if range == UsageRange::Recent || scai::supports(&a.site) {
             let (rows, complete) = self.collect(a, rt, start, end, None, None).await?;
             return Ok((stats::aggregate(&rows, start, end), complete));
         }
@@ -1508,7 +1545,34 @@ impl Engine {
                 true,
                 None,
             )
-        } else if matches!(query.range, UsageRange::Week | UsageRange::Recent) {
+        } else if scai::supports(&a.site) && query.api_key_id.is_some() {
+            // ScAI's log API does not filter by token ID. Match complete records locally
+            // so keys with the same name do not get combined.
+            let (rows, complete) = self
+                .collect(
+                    &a,
+                    &rt,
+                    start,
+                    end,
+                    query.api_key_id,
+                    query.model.as_deref(),
+                )
+                .await
+                .map_err(|e| e.message)?;
+            let total = rows.len() as u64;
+            let offset = u64::from(page - 1) * u64::from(size);
+            (
+                rows.into_iter()
+                    .skip(offset as usize)
+                    .take(size as usize)
+                    .collect(),
+                total,
+                complete,
+                (!complete).then(|| "仅显示已读取日志中的匹配记录。".into()),
+            )
+        } else if scai::supports(&a.site)
+            || matches!(query.range, UsageRange::Week | UsageRange::Recent)
+        {
             let result = self
                 .window_records(&a, &rt, &query, page, size, now)
                 .await
@@ -1550,15 +1614,30 @@ impl Engine {
         let (start, end) = stats::bounds(query.range, a.preferences.recent_minutes, tz, now)?;
         // The personal models endpoint accepts dates, not precise timestamps.
         // Expose the actual candidate coverage rather than claiming a rolling window.
-        let start = stats::midnight(start.with_timezone(&tz).date_naive(), tz)?;
-        let end = stats::midnight(
-            end.with_timezone(&tz)
-                .date_naive()
-                .succ_opt()
-                .ok_or("日期无效")?,
-            tz,
-        )?;
-        let cache_key = format!("{:?}|{start}|{end}|{}", query.range, a.preferences.timezone);
+        let (start, end) = if scai::supports(&a.site) {
+            (start, end)
+        } else {
+            let start = stats::midnight(start.with_timezone(&tz).date_naive(), tz)?;
+            let end = stats::midnight(
+                end.with_timezone(&tz)
+                    .date_naive()
+                    .succ_opt()
+                    .ok_or("日期无效")?,
+                tz,
+            )?;
+            (start, end)
+        };
+        let cache_key = if scai::supports(&a.site) {
+            format!(
+                "{:?}|{}|{}|{}",
+                query.range,
+                start.with_timezone(&tz).date_naive(),
+                a.preferences.timezone,
+                a.preferences.recent_minutes
+            )
+        } else {
+            format!("{:?}|{start}|{end}|{}", query.range, a.preferences.timezone)
+        };
         let mut cache = rt.filter_options.lock().await;
         if let Some((key, at, result)) = &*cache {
             if !query.force && key == &cache_key && now.timestamp() - at < 300 {
@@ -1610,6 +1689,25 @@ impl Engine {
                 .collect();
             result.models_complete = true;
             result.keys_complete = true;
+        } else if scai::supports(&a.site) {
+            let (rows, complete) = self
+                .collect(&a, &rt, start, end, None, None)
+                .await
+                .map_err(|e| e.message)?;
+            let mut keys = BTreeMap::new();
+            for row in rows {
+                if row.api_key_id > 0 {
+                    keys.entry(row.api_key_id).or_insert(row.api_key_name);
+                }
+                result.models.push(row.model);
+            }
+            result.keys = keys
+                .into_iter()
+                .map(|(id, name)| KeyOption { id, name })
+                .collect();
+            result.models_complete = complete;
+            result.keys_complete = complete;
+            result.message = (!complete).then(|| "筛选选项仅包含已读取的日志。".into());
         } else {
             let params =
                 Self::dates(&a, start, end - Duration::nanoseconds(1)).map_err(|e| e.message)?;
@@ -1748,7 +1846,10 @@ impl Engine {
                 return Ok(result);
             }
         }
-        if !a.demo && matches!(query.range, UsageRange::Today | UsageRange::Month) {
+        if !a.demo
+            && !scai::supports(&a.site)
+            && matches!(query.range, UsageRange::Today | UsageRange::Month)
+        {
             let tz = stats::timezone(&a.preferences.timezone)?;
             let (start, end) = stats::bounds(query.range, a.preferences.recent_minutes, tz, now)?;
             let mut params = Self::dates(&a, start, end).map_err(|e| e.message)?;
@@ -1982,6 +2083,7 @@ impl Engine {
                 cache_creation_tokens: 800,
                 total_tokens: 0,
                 cache_rate: None,
+                cache_unavailable: false,
             };
             totals.recalculate();
             rows.push(UsageRecord {

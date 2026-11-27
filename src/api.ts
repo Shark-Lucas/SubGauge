@@ -5,7 +5,7 @@ import { demoApi } from './demo'
 
 export const isNative = '__TAURI_INTERNALS__' in window
 export const isDemo = !isNative && new URLSearchParams(location.search).get('demo') === '1'
-type NativeTotals = { cost: string; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number }
+type NativeTotals = { cost: string; requests: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; cacheUnavailable?: boolean }
 type NativeAccount = { id: string; site: string; email: string; role: string; preferences: AccountPreferences & { alias: string }; needsLogin: boolean; demo: boolean }
 type NativeRecord = { id: number; createdAt: string; model: string; apiKeyId: number; apiKeyName: string; totals: NativeTotals; durationMs?: number }
 type NativeSnapshot = { accountId: string; generation: number; range: UsageRange; timezone: string; start: string; end: string; totals: NativeTotals | null; recent: NativeTotals | null; latest: NativeRecord | null; balance: string | null; sync: { state: string; message: string | null; usageSyncedAt: string | null; balanceSyncedAt: string | null; recentSyncedAt?: string | null; complete: boolean; usage?: SyncPart; balance?: SyncPart; recent?: SyncPart; latest?: SyncPart } }
