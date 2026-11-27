@@ -885,12 +885,22 @@ async fn totp_challenge_stays_native_and_failed_login_is_not_saved() {
     let (site,server)=server(|request|{
         if request.starts_with("POST /api/v1/auth/login/2fa") {assert!(request.contains("test-temp-token"));assert!(request.contains("totp_code"));return ok(json!({"access_token":"test-access","expires_in":3600}));}
         if request.starts_with("POST /api/v1/auth/login") {return ok(json!({"requires_2fa":true,"temp_token":"test-temp-token","user_email_masked":"t***@example.com"}));}
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer test-access"));
+        if request.starts_with("GET /api/v1/usage/stats") {
+            return ok(json!({"total_requests":42,"total_actual_cost":"2.34",
+                "total_input_tokens":0,"total_output_tokens":0,
+                "total_cache_read_tokens":0,"total_cache_creation_tokens":0}));
+        }
+        if request.starts_with("GET /api/v1/usage?") {
+            return ok(json!({"items":[],"total":0}));
+        }
         ok(json!({"id":7,"email":"test@example.com","role":"user","balance":12.3}))
     }).await;
     let engine = engine();
     let result = engine
         .login(LoginInput {
-            site,
+            // A fully qualified localhost name resolves locally but was rejected by the old check.
+            site: site.replacen("127.0.0.1", "localhost.", 1),
             email: "test@example.com".into(),
             password: "test-password".into(),
             alias: "测试".into(),
@@ -909,6 +919,13 @@ async fn totp_challenge_stays_native_and_failed_login_is_not_saved() {
         .unwrap();
     assert_eq!(result.status, "success");
     assert_eq!(result.state.unwrap().accounts[0].role, "user");
+    let snapshot = engine
+        .refresh(None, None, true)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert_eq!(snapshot.totals.unwrap().requests, 42);
     let disk = std::fs::read_to_string(&engine.path).unwrap();
     assert!(!disk.contains("test-access"));
     assert!(!disk.contains("test-password"));

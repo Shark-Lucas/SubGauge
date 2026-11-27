@@ -46,11 +46,6 @@ pub fn normalize_site(input: &str) -> Result<String, String> {
     {
         return Err("站点地址不能包含凭据、查询参数或片段。".into());
     }
-    if url.scheme() == "http"
-        && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-    {
-        return Err("请使用 HTTPS 保护登录凭据；仅本机地址允许 HTTP。".into());
-    }
     let path = url
         .path()
         .trim_end_matches('/')
@@ -251,6 +246,14 @@ mod tests {
         );
         assert!(normalize_site("https://secret@example.com").is_err());
         assert!(normalize_site("https://example.com/?token=x").is_err());
-        assert!(normalize_site("http://example.com").is_err());
+        assert_eq!(
+            normalize_site("http://sub.example.com:8080/sub/api/v1/").unwrap(),
+            "http://sub.example.com:8080/sub"
+        );
+        assert_eq!(
+            normalize_site("http://192.168.1.10:8080/").unwrap(),
+            "http://192.168.1.10:8080"
+        );
+        assert!(normalize_site("ftp://example.com").is_err());
     }
 }
